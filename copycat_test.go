@@ -1,6 +1,8 @@
 package copycat
 
 import (
+	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -443,4 +445,171 @@ func TestCustomFuncsAndRenderModel(t *testing.T) {
 
 	assert.Equal(t, "My App", model["projectName"], "projectName should remain unchanged")
 	assert.Equal(t, "my_app", model["projectSlug"], "projectSlug should be rendered correctly")
+}
+
+func TestStaleTmplOutputIsRemoved(t *testing.T) {
+	// A .tmpl template that renders empty must remove the output of a previous run,
+	// whose name does not carry the .tmpl extension.
+	inFS := afero.NewMemMapFs()
+	outFS := afero.NewMemMapFs()
+
+	err := afero.WriteFile(inFS, filepath.Join("template", "db.go.tmpl"), []byte("{{ if .hasDb }}package db{{ end }}"), 0o644)
+	require.NoError(t, err)
+	err = afero.WriteFile(inFS, filepath.Join("template", "notes.txt"), []byte("{{ if .hasDb }}notes{{ end }}"), 0o644)
+	require.NoError(t, err)
+
+	run := func(hasDb bool) {
+		cc, err := NewCopyCat(inFS, outFS, map[string]any{"hasDb": hasDb})
+		require.NoError(t, err)
+		require.NoError(t, cc.Run("template", "output", false))
+	}
+
+	run(true)
+	content, err := afero.ReadFile(outFS, filepath.Join("output", "db.go"))
+	require.NoError(t, err, "db.go should be created without the .tmpl extension")
+	assert.Equal(t, "package db", string(content))
+	exists, err := afero.Exists(outFS, filepath.Join("output", "notes.txt"))
+	require.NoError(t, err)
+	assert.True(t, exists, "notes.txt should be created")
+
+	run(false)
+	exists, err = afero.Exists(outFS, filepath.Join("output", "db.go"))
+	require.NoError(t, err)
+	assert.False(t, exists, "stale db.go should be removed")
+	exists, err = afero.Exists(outFS, filepath.Join("output", "notes.txt"))
+	require.NoError(t, err)
+	assert.False(t, exists, "stale notes.txt should be removed")
+}
+
+func TestDryRunSkipShowsOutputName(t *testing.T) {
+	inFS := afero.NewMemMapFs()
+	outFS := afero.NewMemMapFs()
+
+	err := afero.WriteFile(inFS, filepath.Join("template", "db.go.tmpl"), []byte(""), 0o644)
+	require.NoError(t, err)
+	err = afero.WriteFile(inFS, filepath.Join("template", "main.go.tmpl"), []byte("package main"), 0o644)
+	require.NoError(t, err)
+
+	cc, err := NewCopyCat(inFS, outFS, map[string]any{})
+	require.NoError(t, err)
+
+	// capture what the dry run prints
+	stdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	runErr := cc.Run("template", "output", true)
+	os.Stdout = stdout
+	require.NoError(t, w.Close())
+	printed, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, runErr)
+
+	out := string(printed)
+	assert.Contains(t, out, "[SKIP] "+filepath.Join("output", "db.go")+" (")
+	assert.Contains(t, out, "[FILE] "+filepath.Join("output", "main.go")+" (")
+	assert.NotContains(t, out, ".tmpl", "the .tmpl extension should never be reported")
+}
+
+// statErrFs fails Stat for a single path.
+type statErrFs struct {
+	afero.Fs
+	failPath string
+	err      error
+}
+
+func (f statErrFs) Stat(name string) (os.FileInfo, error) {
+	if name == f.failPath {
+		return nil, f.err
+	}
+	return f.Fs.Stat(name)
+}
+
+func TestExistsCheckErrorIsReported(t *testing.T) {
+	// A failure checking for the output of an empty template must not be ignored.
+	inFS := afero.NewMemMapFs()
+	statErr := errors.New("stat failed")
+	outFS := statErrFs{
+		Fs:       afero.NewMemMapFs(),
+		failPath: filepath.Join("output", "empty.txt"),
+		err:      statErr,
+	}
+
+	err := afero.WriteFile(inFS, filepath.Join("template", "empty.txt"), []byte(""), 0o644)
+	require.NoError(t, err)
+
+	cc, err := NewCopyCat(inFS, outFS, map[string]any{})
+	require.NoError(t, err)
+
+	err = cc.Run("template", "output", false)
+	require.ErrorIs(t, err, statErr)
+}
+
+func TestPreExistingEmptyTargetDirectoryIsKept(t *testing.T) {
+	// A directory the template maps to, but that already existed, is kept even if
+	// nothing is generated into it. One created by copycat is removed.
+	inFS := afero.NewMemMapFs()
+	outFS := afero.NewMemMapFs()
+
+	for _, dir := range []string{"existing", "created"} {
+		err := afero.WriteFile(inFS, filepath.Join("template", dir, "empty.txt"), []byte(""), 0o644)
+		require.NoError(t, err)
+	}
+	require.NoError(t, outFS.MkdirAll(filepath.Join("output", "existing"), 0o755))
+
+	cc, err := NewCopyCat(inFS, outFS, map[string]any{})
+	require.NoError(t, err)
+	require.NoError(t, cc.Run("template", "output", false))
+
+	exists, err := afero.DirExists(outFS, filepath.Join("output", "existing"))
+	require.NoError(t, err)
+	assert.True(t, exists, "pre-existing empty directory should be kept")
+
+	exists, err = afero.DirExists(outFS, filepath.Join("output", "created"))
+	require.NoError(t, err)
+	assert.False(t, exists, "empty directory created by copycat should be removed")
+}
+
+func TestOutputFilePermissions(t *testing.T) {
+	inFS := afero.NewMemMapFs()
+	outFS := afero.NewMemMapFs()
+
+	err := afero.WriteFile(inFS, filepath.Join("template", "main.go"), []byte("package main"), 0o644)
+	require.NoError(t, err)
+	err = afero.WriteFile(inFS, filepath.Join("template", "readonly.txt"), []byte("read only"), 0o444)
+	require.NoError(t, err)
+	err = afero.WriteFile(inFS, filepath.Join("template", "run.sh.tmpl"), []byte("#!/bin/sh"), 0o755)
+	require.NoError(t, err)
+
+	cc, err := NewCopyCat(inFS, outFS, map[string]any{})
+	require.NoError(t, err)
+	require.NoError(t, cc.Run("template", "output", false))
+
+	perm := func(name string) fs.FileMode {
+		info, err := outFS.Stat(filepath.Join("output", name))
+		require.NoError(t, err)
+		return info.Mode().Perm()
+	}
+
+	assert.Equal(t, fs.FileMode(0o644), perm("main.go"), "regular files should not be executable")
+	assert.Equal(t, fs.FileMode(0o644), perm("readonly.txt"), "output should stay writable for later runs")
+	assert.Equal(t, fs.FileMode(0o755), perm("run.sh"), "execute bit of the template should be kept")
+}
+
+func TestExpandPathUnsignedScalars(t *testing.T) {
+	tests := map[string]any{
+		"uint":   uint(7),
+		"uint8":  uint8(7),
+		"uint16": uint16(7),
+		"uint32": uint32(7),
+		"uint64": uint64(7),
+	}
+	for name, value := range tests {
+		t.Run(name, func(t *testing.T) {
+			results, err := expandPath("v{{ version }}", map[string]any{"version": value})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, "v7", results[0].value)
+		})
+	}
 }
