@@ -2,7 +2,7 @@
 // This is an example of how we can create our own binary with our custom functions
 // and the template embedded in the binary using Go's embed package.
 
-package examples
+package main
 
 import (
 	"embed"
@@ -49,7 +49,7 @@ func main() {
 	)
 	noError(err, "failed to create CopyCat: %+v", err)
 
-	err = cc.Run(".", *outputDir, *dryRun)
+	err = cc.Run("template", *outputDir, *dryRun)
 	noError(err, "failed to process directory: %+v", err)
 
 	if *dryRun {

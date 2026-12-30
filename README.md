@@ -122,24 +122,18 @@ Optional:
 
 ## Examples
 
-The `examples/` directory contains a complete working example:
+The `examples/` directory contains a complete working example. Its model uses a custom
+`slugify` template function, so it is run through its own small binary (`examples/main.go`),
+which registers that function and embeds the template directory, rather than the stock `copycat` CLI:
 
 ```bash
+cd examples
+
 # Preview the example
-copycat -model examples/model.yaml -template examples/template -out ./output -dry-run
+go run . -out ../output -dry-run
 
 # Generate actual files
-copycat -model examples/model.yaml -template examples/template -out ./output
-```
-
-Or run directly from source:
-
-```bash
-# Preview the example
-go run cmd/copycat/main.go -model examples/model.yaml -template examples/template -out ./output -dry-run
-
-# Generate actual files
-go run cmd/copycat/main.go -model examples/model.yaml -template examples/template -out ./output
+go run . -out ../output
 ```
 
 ## Template Features

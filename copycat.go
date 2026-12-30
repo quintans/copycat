@@ -98,9 +98,7 @@ func (cc *CopyCat) Run(templatePath string, outPath string, dryRun bool) error {
 	return cc.processDir(templatePath, outPath, cc.model, dryRun)
 }
 
-// ProcessDir processes a template directory and writes output to outFS
-//
-// This function is made public to allow creating other projects to call it directly.
+// processDir processes a template directory and writes output to outputFS
 func (cc *CopyCat) processDir(currentTemplatePath string, currentOutPath string, ctx any, dryRun bool) error {
 	entries, err := afero.ReadDir(cc.templateFS, currentTemplatePath) // Pre-check to ensure templatePath exists
 	if err != nil {
@@ -117,9 +115,14 @@ func (cc *CopyCat) processDir(currentTemplatePath string, currentOutPath string,
 			outPath := filepath.Join(currentOutPath, item.value)
 
 			if entry.IsDir() {
+				existed := false
 				if dryRun {
 					fmt.Printf("[DIR]  %s\n", outPath)
 				} else {
+					existed, err = afero.DirExists(cc.outputFS, outPath)
+					if err != nil {
+						return faults.Wrap(err)
+					}
 					if err := cc.outputFS.MkdirAll(outPath, 0755); err != nil {
 						return faults.Wrap(err)
 					}
@@ -129,9 +132,9 @@ func (cc *CopyCat) processDir(currentTemplatePath string, currentOutPath string,
 					return faults.Wrap(err)
 				}
 
-				// After processing the directory, check if it is empty and remove if so
-				// We do this here to avoid removing directories that were not created by copycat
-				if !dryRun {
+				// After processing the directory, check if it is empty and remove if so.
+				// Directories that were not created by copycat are left alone.
+				if !dryRun && !existed {
 					subEntries, err := afero.ReadDir(cc.outputFS, outPath)
 					if err != nil {
 						return faults.Wrap(err)
@@ -156,16 +159,20 @@ func (cc *CopyCat) processDir(currentTemplatePath string, currentOutPath string,
 				return faults.Wrap(err)
 			}
 
+			// the .tmpl extension is never part of the output name
+			outPath = strings.TrimSuffix(outPath, ".tmpl")
+
 			if content == "" {
 				if dryRun {
 					fmt.Printf("[SKIP] %s (empty after rendering)\n", outPath)
 				}
 				// if the file exists from a previous run, remove it
 				if !dryRun {
-					if exists, err := afero.Exists(cc.outputFS, outPath); exists {
-						if err != nil {
-							return faults.Wrap(err)
-						}
+					exists, err := afero.Exists(cc.outputFS, outPath)
+					if err != nil {
+						return faults.Wrap(err)
+					}
+					if exists {
 						// Remove the existing file
 						if err = cc.outputFS.Remove(outPath); err != nil {
 							return faults.Wrap(err)
@@ -176,13 +183,14 @@ func (cc *CopyCat) processDir(currentTemplatePath string, currentOutPath string,
 				continue
 			}
 
-			outPath = strings.TrimSuffix(outPath, ".tmpl")
 			if dryRun {
 				fmt.Printf("[FILE] %s (%d bytes)\n", outPath, len(content))
 				continue
 			}
 			// Write the rendered content to the output file
-			if err := afero.WriteFile(cc.outputFS, outPath, []byte(content), 0755); err != nil {
+			// regular files are not executable, unless the template file is
+			perm := 0644 | (entry.Mode().Perm() & 0111)
+			if err := afero.WriteFile(cc.outputFS, outPath, []byte(content), perm); err != nil {
 				return faults.Wrap(err)
 			}
 		}
@@ -274,7 +282,7 @@ func resolveKeyPathWithContext(parent, data any, keys []string) []pathContext {
 func isScalar(v any) bool {
 	switch v.(type) {
 	case string,
-		uint8, uint16, uint32, uint64,
+		uint, uint8, uint16, uint32, uint64,
 		int, int8, int16, int32, int64,
 		float32, float64, bool:
 		return true
